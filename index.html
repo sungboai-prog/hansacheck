@@ -76,8 +76,11 @@ const KIDS = CFG.KIDS || [
 ];
 const PARENTS = CFG.PARENTS || [ { id: "dad", name: "아빠" }, { id: "mom", name: "엄마" } ];
 const DEFAULT_RULES = CFG.DEFAULT_RULES || { days: [false, false, false, false, true, true, true], total: 480, session: 120, rest: 120 };
-const APP_VERSION = "v8 (11/27)";
+const APP_VERSION = "v9 (11/28)";
 const liveDot = st => st.state === "running" ? `<span class="live" role="img" aria-label="지금 사용 중"></span>` : "";
+// a session that ran past its plan before being stopped
+const isOver = x => x.end != null && (x.end - x.start) / MIN > x.plan + 1;
+const tagOf = x => x.end == null ? "running" : (x.how === "self" && isOver(x)) ? "over" : x.how;
 const PLAN_STEPS = [30, 60, 90, 120];
 const planLabel = m => m === 90 ? "1시간 반" : fmt(m);
 const TIMER_SHORTCUT = "핸사췍 타이머";
@@ -109,7 +112,7 @@ const STATE_PILL = {
   running: ["사용 중", "#E3EDFD", "#1E4FB8"], rest: ["휴식 중", "#FDF0E1", "#8A4310"], ready: ["사용 가능", "#E1F3EE", "#0F6B5A"],
   off: ["쉬는 날", "#ECEEF1", "#4B5160"], weekdone: ["이번 주 끝", "#FDE7E2", "#A3270F"]
 };
-const TAG = { self: ["스스로 정지", "#E1F3EE", "#0F6B5A"], auto: ["자동 정지", "#FDF0E1", "#8A4310"], parent: ["부모가 정지", "#ECEEF1", "#4B5160"], running: ["사용 중", "#E3EDFD", "#1E4FB8"] };
+const TAG = { over: ["초과 후 정지", "#FDF0E1", "#8A4310"], self: ["스스로 정지", "#E1F3EE", "#0F6B5A"], auto: ["자동 정지", "#FDF0E1", "#8A4310"], parent: ["부모가 정지", "#ECEEF1", "#4B5160"], running: ["사용 중", "#E3EDFD", "#1E4FB8"] };
 const BACK_SVG = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"></path></svg>`;
 
 // ---------- storage: demo (this phone only) ----------
@@ -192,12 +195,12 @@ async function firebaseStore(onErr) {
 function kidStatus(kid, S, t) {
   const R = S.rules, ws = weekStartOf(t);
   const all = S.sessions.filter(s => s.kid === kid.id && s.start >= ws && s.how !== "undo").sort((a, b) => a.start - b.start);
-  const endOf = s => s.end != null ? s.end : Math.min(t, s.start + s.plan * MIN);
+  const endOf = s => s.end != null ? s.end : t;
   const used = s => Math.max(0, (endOf(s) - s.start) / MIN);
   const weekUsed = all.reduce((a, s) => a + used(s), 0);
   const bonus = S.requests.filter(r => r.kid === kid.id && r.status === "ok" && r.created >= ws).reduce((a, r) => a + (r.minutes || 0), 0);
   const limit = Math.max(0, R.total + bonus);
-  const open = all.find(s => s.end == null && t < s.start + s.plan * MIN) || null;
+  const open = all.find(s => s.end == null) || null;
   let blockUsed = 0, prevEnd = null;
   for (const s of all) {
     if (prevEnd != null && s.start - prevEnd >= R.rest * MIN) blockUsed = 0;
@@ -209,7 +212,7 @@ function kidStatus(kid, S, t) {
   const blockLeft = Math.max(0, R.session - blockUsed);
   const allowedToday = !!R.days[dayIdx(t)];
   const finished = all.filter(s => s.end != null && (s.how === "self" || s.how === "auto"));
-  const selfN = finished.filter(s => s.how === "self").length;
+  const selfN = finished.filter(s => s.how === "self" && !isOver(s)).length;
   let state;
   if (open) state = "running";
   else if (!allowedToday) state = "off";
@@ -285,7 +288,6 @@ function checkAlarms(t) {
       const left = (end - t) / MIN;
       for (const w of [10, 5]) if (left <= w && left > w - 1 && s.plan > w && !alarmed.has(s.id + ":" + w)) { alarmed.add(s.id + ":" + w); beep(2, 0.4, 660); }
     }
-    if (s.how === "auto" && t >= end && t - end < 2 * MIN && !alarmed.has(s.id + ":end")) { alarmed.add(s.id + ":end"); ui.alarm = s.id; startAlarm(); }
     if (s.end == null && t >= end && !alarmed.has(s.id + ":end")) { alarmed.add(s.id + ":end"); ui.alarm = s.id; startAlarm(); }
   }
 }
@@ -299,11 +301,6 @@ function render() {
   if (loadError) { app.innerHTML = `<h1>핸사췍</h1><div class="err">연결에 문제가 있어요: ${esc(loadError)}<br>설치 안내서의 Firebase 설정(익명 로그인, 보안 규칙)을 확인해 주세요.</div>`; return; }
   if (!S) return;
   const t = now();
-  for (const s of S.sessions) {
-    if (s.end == null && s.how !== "undo" && t >= s.start + s.plan * MIN && !autoDone.has(s.id)) {
-      autoDone.add(s.id); store.updateSession(s.id, { end: s.start + s.plan * MIN, how: "auto" });
-    }
-  }
   syncDevice();
   if (!isParent(role)) checkAlarms(t); else checkNotices(t);
   let html;
@@ -351,7 +348,7 @@ function loadMonth(ms) {
 }
 function monthStats(k, data, t) {
   const ss = data.sessions.filter(x => x.kid === k.id && x.how !== "undo");
-  const endOf = x => x.end != null ? x.end : Math.min(t, x.start + x.plan * MIN);
+  const endOf = x => x.end != null ? x.end : t;
   const used = x => Math.max(0, (endOf(x) - x.start) / MIN);
   const total = ss.reduce((a, x) => a + used(x), 0);
   const days = new Set(ss.map(x => new Date(x.start).toDateString())).size;
@@ -361,7 +358,8 @@ function monthStats(k, data, t) {
   const weeks = {};
   ss.forEach(x => { const w = weekStartOf(x.start); weeks[w] = (weeks[w] || 0) + used(x); });
   return { total, n: ss.length, days, avg: days ? total / days : 0,
-    self: fin.filter(x => x.how === "self").length, auto: fin.filter(x => x.how === "auto").length,
+    self: fin.filter(x => x.how === "self" && !isOver(x)).length, over: fin.filter(x => x.how === "self" && isOver(x)).length,
+    overMin: fin.filter(x => x.how === "self" && isOver(x)).reduce((a, x) => a + used(x) - x.plan, 0), auto: fin.filter(x => x.how === "auto").length,
     pStop: fin.filter(x => x.how === "parent").length, pStart: ss.filter(x => x.by).length,
     reqN: reqs.length, okN: ok.length, okMin: ok.reduce((a, r) => a + (r.minutes || 0), 0), weeks };
 }
@@ -404,7 +402,7 @@ function viewStats(t) {
   </div>`;
   const per = all.map(x => {
     const m = x.m, k = x.k;
-    const rate = (m.self + m.auto + m.pStop) ? Math.round(m.self / (m.self + m.auto + m.pStop) * 100) : null;
+    const rate = (m.self + m.over + m.auto + m.pStop) ? Math.round(m.self / (m.self + m.over + m.auto + m.pStop) * 100) : null;
     const cell = (v, l) => `<div class="col" style="align-items:center;text-align:center"><div style="font-size:17px;font-weight:800">${v}</div><div class="muted" style="font-size:12px">${l}</div></div>`;
     return `
     <div class="card">
@@ -418,8 +416,9 @@ function viewStats(t) {
           <span style="width:74px;text-align:right;font-size:12px;font-weight:700">${fmt(v)}</span></div>`; }).join("")}
       </div>
       <div class="col" style="gap:4px;font-size:13px">
-        <div class="row"><span>스스로 정지</span><span style="font-weight:800">${m.self}번${rate != null ? " (" + rate + "%)" : ""}</span></div>
-        <div class="row"><span>자동 정지 (시간 다 돼서)</span><span style="font-weight:700">${m.auto}번</span></div>
+        <div class="row"><span>시간 안에 스스로 정지</span><span style="font-weight:800">${m.self}번${rate != null ? " (" + rate + "%)" : ""}</span></div>
+        <div class="row"><span>계획 넘겨서 정지</span><span style="font-weight:700">${m.over}번${m.overMin >= 1 ? " (총 " + fmt(m.overMin) + " 초과)" : ""}</span></div>
+        ${m.auto ? `<div class="row"><span>자동 정지 (예전 방식)</span><span style="font-weight:700">${m.auto}번</span></div>` : ""}
         <div class="row"><span>부모가 대신 시작 / 정지</span><span style="font-weight:700">${m.pStart}번 / ${m.pStop}번</span></div>
         <div class="row"><span>추가 시간 요청 → 승인</span><span style="font-weight:700">${m.reqN}번 → ${m.okN}번${m.okMin ? " (+" + fmt(m.okMin) + ")" : ""}</span></div>
       </div>
@@ -493,7 +492,7 @@ function viewNotices() {
 function viewAlarm(kid) {
   return `<div class="banner" role="alert" style="background:#C2410C;color:#fff;display:flex;flex-direction:column;gap:10px;align-items:stretch;text-align:center">
     <div style="font-size:20px">계획한 시간이 끝났어요!</div>
-    <div style="font-size:14px;font-weight:600">폰을 내려놓을 시간이에요</div>
+    <div style="font-size:14px;font-weight:600">정지를 눌러야 멈춰요. 그때까지 시간은 계속 기록돼요</div>
     <button class="btn" data-act="alarmOk">알겠어요</button></div>`;
 }
 
@@ -509,17 +508,20 @@ function viewKid(kid, t) {
   let body = "";
   if (st.state === "running") {
     const s = st.open, end = s.start + s.plan * MIN, remain = (end - t) / MIN, el = (t - s.start) / MIN;
-    const warn = remain <= 10;
+    const over = remain <= 0, warn = !over && remain <= 10;
     body = `
     <div class="card" style="align-items:stretch">
-      ${ring(Math.ceil(remain) / s.plan, warn ? "#E8742C" : kid.ink, `<div class="muted">남은 시간</div><div style="font-size:32px;font-weight:800">${fmt(Math.ceil(remain))}</div><div class="muted">${fmt(el)} 사용 / 계획 ${fmt(s.plan)}</div>`)}
-      <div class="muted" style="text-align:center">${s.by ? esc(roleName(s.by)) + "가 대신 시작했어요 · " : ""}${fmtClock(end)}에 끝나요</div>
+      ${over
+        ? ring(1, "#C2410C", `<div style="font-size:13px;font-weight:700;color:#A3270F">시간 초과</div><div style="font-size:32px;font-weight:800;color:#A3270F">+${fmt(Math.floor(-remain))}</div><div class="muted">${fmt(el)} 사용 / 계획 ${fmt(s.plan)}</div>`)
+        : ring(Math.ceil(remain) / s.plan, warn ? "#E8742C" : kid.ink, `<div class="muted">남은 시간</div><div style="font-size:32px;font-weight:800">${fmt(Math.ceil(remain))}</div><div class="muted">${fmt(el)} 사용 / 계획 ${fmt(s.plan)}</div>`)}
+      <div class="muted" style="text-align:center">${s.by ? esc(roleName(s.by)) + "가 대신 시작했어요 · " : ""}${over ? fmtClock(end) + "에 계획 시간이 끝났어요" : fmtClock(end) + "에 끝나요"}</div>
+      ${over ? `<div class="banner" style="background:#FDE7E2;color:#A3270F;text-align:center">계획한 시간이 지났어요. 지금 정지를 눌러 주세요<br><span style="font-weight:600;font-size:13px">정지할 때까지 시간은 계속 기록돼요</span></div>` : ""}
       ${warn ? `<div class="banner" style="background:#FDF0E1;color:#8A4310;text-align:center">곧 끝나요! 마무리하고 직접 정지해 봐요</div>` : ""}
       <button class="hold" data-hold="stop" style="background:#C2410C"><div class="fill"></div><span>정지 · 1초 꾹 누르기</span></button>
       ${t - s.start < MIN ? `<button class="btn" data-act="undo">실수로 눌렀어요 · 시작 취소 (기록 안 남음)</button>` : ""}
-      ${ui.phoneTimer && !alarmed.has(s.id + ":timer") ? `<a class="btn primary" style="display:flex;align-items:center;justify-content:center;text-decoration:none" data-act="timerSet" data-arg="${s.id}" href="${shortcutUrl(TIMER_SHORTCUT, Math.ceil(remain))}">아이폰 타이머 맞추기 (${fmt(Math.ceil(remain))})</a>` : ""}
+      ${ui.phoneTimer && !over && !alarmed.has(s.id + ":timer") ? `<a class="btn primary" style="display:flex;align-items:center;justify-content:center;text-decoration:none" data-act="timerSet" data-arg="${s.id}" href="${shortcutUrl(TIMER_SHORTCUT, Math.ceil(remain))}">아이폰 타이머 맞추기 (${fmt(Math.ceil(remain))})</a>` : ""}
     </div>
-    <div class="card muted">끝나기 10분 전·5분 전에 소리로 알려 주고, 끝나면 알람이 울려요. 앱을 닫아 두면 소리가 안 나니${ui.phoneTimer ? " 아이폰 타이머를 꼭 맞춰 두세요." : " 아래 '아이폰 타이머 함께 쓰기'를 켜 두세요."}</div>`;
+    <div class="card muted">끝나기 10분 전·5분 전에 소리로 알려 주고, 끝나면 알람이 울려요. 시간이 지나도 정지를 눌러야 멈추고, 넘긴 시간도 모두 기록돼요. 앱을 닫아 두면 소리가 안 나니${ui.phoneTimer ? " 아이폰 타이머를 꼭 맞춰 두세요." : " 아래 '아이폰 타이머 함께 쓰기'를 켜 두세요."}</div>`;
   } else if (st.state === "off") {
     body = `<div class="card"><h2>오늘은 쉬는 날이에요</h2><div class="muted">다음 사용일: ${nextAllowedText(R, t)}</div></div>`;
   } else if (st.state === "weekdone") {
@@ -541,15 +543,15 @@ function viewKid(kid, t) {
       <div class="col"><h2>이번엔 얼마나 쓸 거야?</h2><div class="muted">지금은 최대 ${fmt(st.maxPlan)}까지 쓸 수 있어요</div></div>
       <div class="grid4">${opts.map(m => `<button class="opt ${ui.plan === m ? "on" : ""}" aria-pressed="${ui.plan === m}" data-act="plan" data-arg="${m}" ${okPlan(m) ? "" : "disabled"}>${planLabel(m)}</button>`).join("")}</div>
       <button class="hold" data-hold="start" style="background:${kid.ink}"><div class="fill"></div><span>${fmt(ui.plan)} 시작 · 1초 꾹 누르기</span></button>
-      <div class="muted" style="text-align:center">시작을 누른 다음에 폰을 써요. 계획한 시간이 지나면 자동으로 멈춘 것으로 기록돼요.</div>
+      <div class="muted" style="text-align:center">시작을 누른 다음에 폰을 써요. 다 쓰면 꼭 정지를 눌러요. 누를 때까지 시간이 계속 가요.</div>
     </div>`;
   }
   let after = "";
   const ls = ui.lastStop;
   if (ls && t - ls.at < MIN) {
     const s = S.sessions.find(x => x.id === ls.id);
-    if (s && s.how === "self" && t < s.start + s.plan * MIN && st.state !== "running")
-      after = `<div class="banner" style="background:${kid.ink};color:#fff">스스로 멈췄어요. 멋져요!</div>${ui.phoneTimer ? `<a class="btn" style="display:flex;align-items:center;justify-content:center;text-decoration:none" href="${shortcutUrl(TIMER_STOP_SHORTCUT)}">아이폰 타이머 끄기</a>` : ""}<button class="btn" data-act="resume">실수로 멈췄어요 · 이어서 쓰기 (1분 안에만)</button>`;
+    if (s && s.how === "self" && st.state !== "running")
+      after = `<div class="banner" style="background:${isOver(s) ? "#FDF0E1;color:#8A4310" : kid.ink + ";color:#fff"}">${isOver(s) ? "멈췄어요. 계획보다 " + fmt((s.end - s.start) / MIN - s.plan) + " 더 썼어요. 다음엔 시간 안에 멈춰 봐요!" : "스스로 멈췄어요. 멋져요!"}</div>${ui.phoneTimer ? `<a class="btn" style="display:flex;align-items:center;justify-content:center;text-decoration:none" href="${shortcutUrl(TIMER_STOP_SHORTCUT)}">아이폰 타이머 끄기</a>` : ""}<button class="btn" data-act="resume">실수로 멈췄어요 · 이어서 쓰기 (1분 안에만)</button>`;
   }
   let req = "";
   if (st.state !== "running") {
@@ -602,7 +604,11 @@ function viewFamily(t, meId) {
 }
 
 function kidLine(st) {
-  if (st.state === "running") { const s = st.open; return `${Math.floor((now() - s.start) / MIN)}분째 사용 중 · 계획 ${fmt(s.plan)} (${fmtClock(s.start)} 시작)`; }
+  if (st.state === "running") {
+    const s = st.open, el = (now() - s.start) / MIN;
+    if (el > s.plan) return `${fmt(Math.floor(el - s.plan))} 초과 중 · ${fmt(Math.floor(el))}째 (계획 ${fmt(s.plan)}, ${fmtClock(s.start)} 시작)`;
+    return `${fmt(Math.floor(el))}째 사용 중 · 계획 ${fmt(s.plan)} (${fmtClock(s.start)} 시작)`;
+  }
   if (st.state === "rest") return `휴식 중 · ${fmtClock(st.restUntil)}부터 사용 가능`;
   if (st.state === "off") return "오늘은 쉬는 날";
   if (st.state === "weekdone") return "이번 주 시간 다 씀";
@@ -666,13 +672,16 @@ function viewParentKid(t) {
   <div class="card" style="gap:4px">
     <div class="row" style="padding-bottom:6px"><div class="t">이번 주 시작·정지 기록</div><div class="muted">스스로 정지 <b style="color:var(--ink)">${st.selfN}/${st.doneN}</b></div></div>
     ${st.all.length === 0 ? `<div class="muted" style="padding:8px 0">아직 기록이 없어요</div>` : st.all.slice().reverse().map(s => {
-      const tag = TAG[s.end == null ? "running" : s.how] || TAG.self;
+      const tag = TAG[tagOf(s)] || TAG.self;
       const conf = ui.confirmDel === s.id;
       return `<div class="log"><div class="col" style="flex:1"><div style="font-size:14px;font-weight:600">${fmtDay(s.start)} · ${fmt(st.used(s))} 사용</div><div class="muted" style="font-size:12px">계획 ${fmt(s.plan)}${s.by ? " · " + esc(roleName(s.by)) + "가 시작" : ""}${s.how === "parent" && s.stoppedBy ? " · " + esc(roleName(s.stoppedBy)) + "가 정지" : ""}</div></div>
         ${pill(tag[0], tag[1], tag[2])}
-        ${conf ? `<button class="btn small danger" data-act="delSession" data-arg="${s.id}">삭제</button>` : `<button class="btn small" data-act="askDel" data-arg="${s.id}" aria-label="기록 정정">정정</button>`}</div>`;
+        ${conf ? "" : `<button class="btn small" data-act="askDel" data-arg="${s.id}" aria-label="${fmtDay(s.start)} 기록 삭제">삭제</button>`}</div>
+        ${conf ? `<div class="banner" role="alertdialog" style="background:#FDE7E2;color:#A3270F;display:flex;flex-direction:column;gap:10px">
+          <div>이 기록(${fmtDay(s.start)} · ${fmt(st.used(s))})을 정말 삭제할까요?<br><span style="font-weight:600;font-size:13px">삭제하면 되돌릴 수 없어요.</span></div>
+          <div class="row"><button class="btn small" style="flex:1" data-act="cancelDel">취소</button><button class="btn small danger" style="flex:1;background:#C2410C;color:#fff" data-act="delSession" data-arg="${s.id}">삭제하기</button></div></div>` : ""}`;
     }).join("")}
-    <div class="muted" style="padding-top:8px">잘못된 기록(예: 시작만 누르고 폰을 안 쓴 경우)은 '정정'으로 지울 수 있어요.</div>
+    <div class="muted" style="padding-top:8px">잘못된 기록(예: 시작만 누르고 폰을 안 쓴 경우)은 '삭제'로 지울 수 있어요. 정지를 깜빡한 경우엔 지우지 말고 위의 '대신 정지하기'에서 실제로 끝난 시각을 고르세요.</div>
   </div>`;
 }
 
@@ -803,6 +812,7 @@ const actions = {
   pPlan(a) { ui.pPlan = Number(a); render(); },
   timeNow(k) { ui[k] = ""; ui.pErr = ""; render(); },
   askDel(id) { ui.confirmDel = id; render(); },
+  cancelDel() { ui.confirmDel = null; render(); },
   delSession(id) { store.deleteSession(id); ui.confirmDel = null; },
 };
 function doHold(kind) {
